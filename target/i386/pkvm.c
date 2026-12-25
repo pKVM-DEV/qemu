@@ -613,13 +613,14 @@ void pkvm_direct_boot_load_kernel(void)
     /*
      * The MADT built by pkvm_build_acpi_tables() declares one
      * Processor Local APIC entry (Type 0, 8-bit APIC ID) per vCPU.
-     * Multi-vCPU enablement supports up to 8 vCPUs on a
-     * single-socket/single-thread topology; anything outside that
-     * range is refused here instead of letting the guest silently
-     * degrade to fewer processors than requested.
+     * The vCPU count is not artificially capped here: vCPUs whose
+     * APIC ID does not fit the 8-bit Type 0 field are rejected
+     * individually by pkvm_build_acpi_tables() instead of being
+     * truncated, so the effective limit is the natural Type 0
+     * APIC-ID range of the requested topology.
      */
-    if (machine->smp.cpus < 1 || machine->smp.cpus > 8) {
-        error_report("pKVM: only -smp 1 to 8 is supported (got %u)",
+    if (machine->smp.cpus < 1) {
+        error_report("pKVM: -smp must be at least 1 (got %u)",
                      machine->smp.cpus);
         exit(1);
     }
