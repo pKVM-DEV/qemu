@@ -499,27 +499,59 @@ static void acpi_init_sdt_header(uint8_t *sdt, const char *sig,
  */
 static void pkvm_build_acpi_tables(uint8_t *zero_page)
 {
+    MachineState *machine = MACHINE(current_machine);
+    X86MachineState *x86ms = X86_MACHINE(machine);
+    unsigned int nr_cpus = machine->smp.cpus;
+    unsigned int i;
     uint8_t rsdp[36] = { 0 };
     uint8_t xsdt[44] = { 0 };
-    uint8_t madt[64] = { 0 };
     uint8_t check[8];
+    /*
+     * MADT layout: SDT header (44) + one Processor Local APIC
+     * entry (8 bytes, Type 0) per vCPU + one I/O APIC entry
+     * (12 bytes).  APIC IDs come from the QEMU topology helper
+     * x86_cpu_apic_id_from_index(); they must fit the 8-bit APIC
+     * ID field of a Type 0 entry.  Larger IDs would require a
+     * Type 9 x2APIC entry, which this direct-boot path does not
+     * build, so they are rejected instead of truncated.
+     */
+    size_t madt_len = 44 + 8 * nr_cpus + 12;
+    g_autofree uint8_t *madt = g_malloc0(madt_len);
 
-    /* MADT: header + local APIC addr/flags + one CPU + one IO APIC */
-    acpi_init_sdt_header(madt, "APIC", sizeof(madt), 5, "QEMUMADT");
+    acpi_init_sdt_header(madt, "APIC", madt_len, 5, "QEMUMADT");
     stl_p(madt + 36, 0xfee00000);       /* local interrupt controller addr */
     stl_p(madt + 40, 1);                /* flags: PCAT_COMPAT */
-    madt[44] = 0;                       /* type: Processor Local APIC */
-    madt[45] = 8;                       /* length */
-    madt[46] = 0;                       /* ACPI processor id */
-    madt[47] = 0;                       /* APIC id */
-    madt[48] = 1;                       /* flags: enabled */
-    madt[52] = 1;                       /* type: I/O APIC */
-    madt[53] = 12;                      /* length */
-    madt[54] = 0;                       /* IO APIC id */
-    madt[55] = 0;                       /* reserved */
-    stl_p(madt + 56, 0xfec00000);       /* IO APIC address */
-    stl_p(madt + 60, 0);                /* GSI base */
-    madt[9] = (uint8_t)(0 - acpi_checksum8(madt, sizeof(madt)));
+
+    for (i = 0; i < nr_cpus; i++) {
+        uint32_t apic_id = x86_cpu_apic_id_from_index(x86ms, i);
+        size_t off = 44 + 8 * i;
+
+        if (apic_id > 254) {
+            error_report("pKVM: APIC ID %u of vCPU %u does not fit a"
+                         " Type 0 MADT entry; x2APIC entries are not"
+                         " built by this direct-boot path",
+                         apic_id, i);
+            exit(1);
+        }
+        madt[off + 0] = 0;              /* type: Processor Local APIC */
+        madt[off + 1] = 8;              /* length */
+        madt[off + 2] = i;              /* ACPI Processor UID */
+        madt[off + 3] = apic_id;        /* APIC ID */
+        stl_p(madt + off + 4, 1);       /* flags: enabled */
+    }
+
+    /* I/O APIC entry follows the per-vCPU Processor Local APICs */
+    {
+        size_t off = 44 + 8 * nr_cpus;
+
+        madt[off + 0] = 1;              /* type: I/O APIC */
+        madt[off + 1] = 12;             /* length */
+        madt[off + 2] = 0;              /* IO APIC id */
+        madt[off + 3] = 0;              /* reserved */
+        stl_p(madt + off + 4, 0xfec00000);  /* IO APIC address */
+        stl_p(madt + off + 8, 0);       /* GSI base */
+    }
+    madt[9] = (uint8_t)(0 - acpi_checksum8(madt, madt_len));
 
     /* XSDT: header + MADT pointer */
     acpi_init_sdt_header(xsdt, "XSDT", sizeof(xsdt), 1, "QEMUXSDT");
@@ -538,7 +570,7 @@ static void pkvm_build_acpi_tables(uint8_t *zero_page)
 
     pkvm_boot_ram_write(PKVM_ACPI_RSDP_ADDR, rsdp, sizeof(rsdp), "RSDP");
     pkvm_boot_ram_write(PKVM_ACPI_XSDT_ADDR, xsdt, sizeof(xsdt), "XSDT");
-    pkvm_boot_ram_write(PKVM_ACPI_MADT_ADDR, madt, sizeof(madt), "MADT");
+    pkvm_boot_ram_write(PKVM_ACPI_MADT_ADDR, madt, madt_len, "MADT");
 
     /* guard against a ROM overlay silently dropping the writes */
     address_space_read(&address_space_memory, PKVM_ACPI_RSDP_ADDR,
@@ -579,12 +611,15 @@ void pkvm_direct_boot_load_kernel(void)
     }
 
     /*
-     * The MADT built by pkvm_build_acpi_tables() declares exactly one
-     * CPU; refuse larger -smp instead of letting the guest silently
-     * degrade to uniprocessor.
+     * The MADT built by pkvm_build_acpi_tables() declares one
+     * Processor Local APIC entry (Type 0, 8-bit APIC ID) per vCPU.
+     * Multi-vCPU enablement supports up to 8 vCPUs on a
+     * single-socket/single-thread topology; anything outside that
+     * range is refused here instead of letting the guest silently
+     * degrade to fewer processors than requested.
      */
-    if (machine->smp.cpus != 1) {
-        error_report("pKVM: only -smp 1 is supported (got %u)",
+    if (machine->smp.cpus < 1 || machine->smp.cpus > 8) {
+        error_report("pKVM: only -smp 1 to 8 is supported (got %u)",
                      machine->smp.cpus);
         exit(1);
     }
